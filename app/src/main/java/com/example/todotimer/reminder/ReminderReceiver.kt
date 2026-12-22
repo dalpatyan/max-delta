@@ -16,8 +16,9 @@ class ReminderReceiver : BroadcastReceiver() {
         val pendingResult = goAsync()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
-                val item = AppGraph.database(context).findById(itemId)
-                if (item != null && !item.isDone) NotificationHelper.showReminder(context, item)
+                AppGraph.repository(context)
+                    .claimReminder(itemId)
+                    ?.let { item -> NotificationHelper.showReminder(context, item) }
             } finally {
                 pendingResult.finish()
             }

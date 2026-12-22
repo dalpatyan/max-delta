@@ -234,12 +234,13 @@ private fun TimeEntryEditorDialog(
         Instant.ofEpochMilli(target.endedAt ?: System.currentTimeMillis()).atZone(zoneId)
     }
     var startDate by remember(target) { mutableStateOf(initialStart.toLocalDate()) }
+    val isExisting = target.runningTimer || target.entry != null
     var startTime by remember(target) {
-        mutableStateOf(initialStart.toLocalTime().withSecond(0).withNano(0))
+        mutableStateOf(initialEditorTime(initialStart.toLocalTime(), isExisting))
     }
     var endDate by remember(target) { mutableStateOf(initialEnd.toLocalDate()) }
     var endTime by remember(target) {
-        mutableStateOf(initialEnd.toLocalTime().withSecond(0).withNano(0))
+        mutableStateOf(initialEditorTime(initialEnd.toLocalTime(), isExisting))
     }
     val startedAt = startDate.atTime(startTime).atZone(zoneId).toInstant().toEpochMilli()
     val endedAt = if (target.runningTimer) {
@@ -360,6 +361,13 @@ private fun DateTimePickerRow(
         }
     }
 }
+
+/**
+ * The time an editor field opens with. New entries use whole minutes. Recorded times keep their
+ * seconds, or saving would change the logged time and block sessions shorter than a minute.
+ */
+internal fun initialEditorTime(time: LocalTime, isExisting: Boolean): LocalTime =
+    if (isExisting) time else time.withSecond(0).withNano(0)
 
 private fun formatTimeLogDateTime(epochMillis: Long): String = Instant.ofEpochMilli(epochMillis)
     .atZone(ZoneId.systemDefault())

@@ -3,6 +3,7 @@ package com.example.todotimer.system
 import android.content.Context
 import com.example.todotimer.data.TaskItem
 import com.example.todotimer.data.RoutineProgress
+import com.example.todotimer.reminder.RoutineAlertLog
 import com.example.todotimer.reminder.RoutineNotificationManager
 import com.example.todotimer.reminder.TimerNotificationManager
 import com.example.todotimer.widget.TaskWidgetUpdater
@@ -20,5 +21,9 @@ class TaskStateNotifier(context: Context) {
         routineNotificationManager.sync(tasks, readyRoutineProgress)
         timerNotificationManager.sync(tasks, routineProgress)
         TaskWidgetUpdater.updateAll(appContext)
+    }
+
+    fun onDatabaseReplaced(latestRoutineRunId: Long) {
+        RoutineAlertLog(appContext).reset(latestRoutineRunId)
     }
 }

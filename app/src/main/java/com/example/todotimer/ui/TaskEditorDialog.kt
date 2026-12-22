@@ -53,7 +53,9 @@ internal fun TaskEditorDialog(
     var selectedRoutineIds by remember(existing?.id, isSubtask) {
         mutableStateOf(emptySet<Long>())
     }
-    val reminderIsValid = reminderAt == null || reminderAt!! > System.currentTimeMillis()
+    // A reminder that already went off stays valid, so the rest of the task can still be edited.
+    val reminderIsValid = reminderAt == null || reminderAt == existing?.reminderAt ||
+        reminderAt!! > System.currentTimeMillis()
     val dialogTitle = when {
         existing != null && isSubtask -> "Edit subtask"
         existing != null -> "Edit task"

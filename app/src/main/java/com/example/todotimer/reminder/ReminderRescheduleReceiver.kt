@@ -15,21 +15,7 @@ class ReminderRescheduleReceiver : BroadcastReceiver() {
         val pendingResult = goAsync()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
-                val scheduler = ReminderScheduler(context)
-                val routineScheduler = RoutineScheduler(context)
-                val longTimerReminderScheduler = LongTimerReminderScheduler(context)
-                AppGraph.database(context)
-                    .getUpcomingReminders(System.currentTimeMillis())
-                    .forEach(scheduler::schedule)
-                AppGraph.database(context)
-                    .getRoutines()
-                    .filter { it.isEnabled }
-                    .forEach(routineScheduler::schedule)
-                AppGraph.database(context)
-                    .getAll()
-                    .filter { it.isTimerRunning }
-                    .forEach(longTimerReminderScheduler::schedule)
-                AppGraph.repository(context).refresh()
+                AppGraph.repository(context).rescheduleAlarms()
             } finally {
                 pendingResult.finish()
             }

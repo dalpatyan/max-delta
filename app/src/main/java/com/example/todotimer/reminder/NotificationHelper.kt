@@ -64,6 +64,10 @@ object NotificationHelper {
         NotificationManagerCompat.from(context).notify(item.id.hashCode(), notification)
     }
 
+    fun cancelReminder(context: Context, taskId: Long) {
+        NotificationManagerCompat.from(context).cancel(taskId.hashCode())
+    }
+
     fun showLongTimerReminder(context: Context, item: TaskItem) {
         if (
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&

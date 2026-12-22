@@ -77,4 +77,68 @@ class RoutineTest {
         )
         assertEquals(selected, RoutineDays.decode(RoutineDays.encode(selected)))
     }
+
+    @Test
+    fun `resuming skips occurrences missed while paused`() {
+        val zone = ZoneId.of("Asia/Kolkata")
+        fun at(day: Int, hour: Int) = LocalDateTime.of(2026, 7, day, hour, 0)
+            .atZone(zone)
+            .toInstant()
+            .toEpochMilli()
+        val routine = Routine(
+            id = 1L,
+            name = "Morning",
+            frequency = RoutineFrequency.DAILY,
+            nextRunAt = at(day = 20, hour = 7),
+            isEnabled = false,
+            taskIds = listOf(1L),
+            createdAt = 0L,
+            updatedAt = 0L,
+        )
+
+        assertEquals(at(day = 24, hour = 7), routine.nextRunAfter(at(day = 23, hour = 9), zone))
+        assertEquals(at(day = 20, hour = 7), routine.nextRunAfter(at(day = 19, hour = 9), zone))
+    }
+
+    @Test
+    fun `monthly routine on the 31st returns to the 31st after a shorter month`() {
+        val zone = ZoneId.of("Asia/Kolkata")
+        fun at(month: Int, day: Int) = LocalDateTime.of(2027, month, day, 7, 0)
+            .atZone(zone)
+            .toInstant()
+            .toEpochMilli()
+
+        fun next(scheduledAt: Long) =
+            RoutineFrequency.MONTHLY.nextOccurrence(scheduledAt, zoneId = zone, dayOfMonth = 31)
+
+        assertEquals(at(2, 28), next(at(1, 31)))
+        assertEquals(at(3, 31), next(at(2, 28)))
+        assertEquals(at(4, 30), next(at(3, 31)))
+    }
+
+    @Test
+    fun `editing a monthly routine in a short month keeps its day unless the date changes`() {
+        val zone = ZoneId.of("Asia/Kolkata")
+        fun at(day: Int, hour: Int) = LocalDateTime.of(2027, 2, day, hour, 0)
+            .atZone(zone)
+            .toInstant()
+            .toEpochMilli()
+        val existing = Routine(
+            id = 1L,
+            name = "Rent",
+            frequency = RoutineFrequency.MONTHLY,
+            nextRunAt = at(day = 28, hour = 7),
+            isEnabled = true,
+            taskIds = listOf(1L),
+            dayOfMonth = 31,
+            createdAt = 0L,
+            updatedAt = 0L,
+        )
+        fun dayFor(firstRunAt: Long, frequency: RoutineFrequency = RoutineFrequency.MONTHLY) =
+            RoutineFrequency.dayOfMonthFor(frequency, firstRunAt, existing, zone)
+
+        assertEquals(31, dayFor(at(day = 28, hour = 9)))
+        assertEquals(15, dayFor(at(day = 15, hour = 7)))
+        assertEquals(null, dayFor(at(day = 28, hour = 7), RoutineFrequency.DAILY))
+    }
 }

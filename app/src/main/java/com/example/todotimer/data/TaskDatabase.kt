@@ -7,7 +7,15 @@ import android.database.DatabaseUtils
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.example.todotimer.util.TimeTracking
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.time.DayOfWeek
+import java.util.UUID
 
 class TaskDatabase(context: Context) : SQLiteOpenHelper(
     context,
@@ -15,6 +23,8 @@ class TaskDatabase(context: Context) : SQLiteOpenHelper(
     null,
     DATABASE_VERSION,
 ) {
+    private val appContext = context.applicationContext
+
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
         db.setForeignKeyConstraintsEnabled(true)
@@ -38,6 +48,7 @@ class TaskDatabase(context: Context) : SQLiteOpenHelper(
                 $COL_TIMER_STARTED_AT INTEGER,
                 $COL_TIMER_ROUTINE_RUN_ID INTEGER,
                 $COL_LONG_TIMER_REMINDED_AT INTEGER,
+                $COL_REMINDER_NOTIFIED_AT INTEGER,
                 $COL_UPDATED_AT INTEGER NOT NULL
             )
             """.trimIndent(),
@@ -55,6 +66,148 @@ class TaskDatabase(context: Context) : SQLiteOpenHelper(
         if (oldVersion < 5) createReusableTasksTable(db)
         if (oldVersion < 6) addRoutinesAndAttribution(db)
         if (oldVersion < 7) addVersionSevenFields(db)
+        if (oldVersion < 8) addVersionEightFields(db)
+    }
+
+    fun exportEncryptedBackup(output: OutputStream, password: CharArray) {
+        EncryptedBackupCodec.encrypt(ByteArrayInputStream(readSnapshot()), output, password)
+    }
+
+    /**
+     * Copies a consistent database file while it stays open, because closing it would crash any
+     * screen or widget that is reading. The transaction keeps writers out during the copy.
+     */
+    private fun readSnapshot(): ByteArray {
+        val db = writableDatabase
+        db.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).use { cursor ->
+            check(cursor.moveToFirst() && cursor.getInt(0) == 0) { "The database is busy." }
+        }
+        db.beginTransactionNonExclusive()
+        try {
+            return appContext.getDatabasePath(DATABASE_NAME).readBytes()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /**
+     * Authenticates and validates the replacement before touching the live database. If opening or
+     * migrating the restored database fails, the previous database is moved back into place.
+     */
+    fun restoreEncryptedBackup(input: InputStream, password: CharArray) {
+        val databaseFile = appContext.getDatabasePath(DATABASE_NAME)
+        val databaseDirectory = requireNotNull(databaseFile.parentFile) {
+            "The database directory is unavailable."
+        }.apply { mkdirs() }
+        val restoreFile = File(
+            databaseDirectory,
+            "$DATABASE_NAME.restore-${UUID.randomUUID()}.tmp",
+        )
+        val rollbackFile = File(
+            databaseDirectory,
+            "$DATABASE_NAME.rollback-${UUID.randomUUID()}.tmp",
+        )
+        var restored = false
+
+        try {
+            restoreFile.outputStream().use { output ->
+                EncryptedBackupCodec.decrypt(input, output, password)
+            }
+            validateDatabaseFile(restoreFile)
+
+            // SQLiteOpenHelper opens under this same lock, so nothing can reopen a half-swapped file.
+            synchronized(this) {
+                close()
+                deleteSidecars(databaseFile)
+                if (databaseFile.exists()) {
+                    moveReplacing(databaseFile, rollbackFile)
+                }
+                moveReplacing(restoreFile, databaseFile)
+
+                try {
+                    val restoredDatabase = writableDatabase
+                    checkDatabaseIntegrity(restoredDatabase)
+                    restored = true
+                } catch (error: Throwable) {
+                    close()
+                    databaseFile.delete()
+                    deleteSidecars(databaseFile)
+                    if (rollbackFile.exists()) {
+                        moveReplacing(rollbackFile, databaseFile)
+                        writableDatabase
+                    }
+                    throw error
+                }
+            }
+        } finally {
+            restoreFile.delete()
+            if (restored) rollbackFile.delete()
+        }
+    }
+
+    private fun validateDatabaseFile(file: File) {
+        val database = try {
+            SQLiteDatabase.openDatabase(
+                file.absolutePath,
+                null,
+                SQLiteDatabase.OPEN_READONLY,
+            )
+        } catch (error: Throwable) {
+            throw BackupException("The backup does not contain a valid Max Delta database.", error)
+        }
+        database.use { candidate ->
+            val version = candidate.version
+            if (version !in 1..DATABASE_VERSION) {
+                throw BackupException(
+                    if (version > DATABASE_VERSION) {
+                        "This backup was created by a newer version of Max Delta."
+                    } else {
+                        "The backup does not contain a supported Max Delta database."
+                    },
+                )
+            }
+            val hasTasks = DatabaseUtils.longForQuery(
+                candidate,
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+                arrayOf(TABLE_TASKS),
+            ) == 1L
+            if (!hasTasks) {
+                throw BackupException("The backup does not contain Max Delta tasks.")
+            }
+            checkDatabaseIntegrity(candidate)
+        }
+    }
+
+    private fun checkDatabaseIntegrity(database: SQLiteDatabase) {
+        val result = database.rawQuery("PRAGMA integrity_check", null).use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) else null
+        }
+        if (result != "ok") {
+            throw BackupException("The backup database is damaged.")
+        }
+    }
+
+    private fun moveReplacing(source: File, destination: File) {
+        try {
+            Files.move(
+                source.toPath(),
+                destination.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE,
+            )
+        } catch (_: AtomicMoveNotSupportedException) {
+            Files.move(
+                source.toPath(),
+                destination.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+            )
+        }
+    }
+
+    private fun deleteSidecars(databaseFile: File) {
+        File(databaseFile.path + "-wal").delete()
+        File(databaseFile.path + "-shm").delete()
+        File(databaseFile.path + "-journal").delete()
     }
 
     fun getObjectives(): List<Objective> = readableDatabase.query(
@@ -112,8 +265,8 @@ class TaskDatabase(context: Context) : SQLiteOpenHelper(
         null,
     ).use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.getLong(0)) } }
 
-    fun deleteObjective(id: Long) {
-        writableDatabase.delete(TABLE_OBJECTIVES, "$COL_ID = ?", arrayOf(id.toString()))
+    fun deleteObjective(id: Long, nowMillis: Long) = keepingRunProgress(nowMillis) { db ->
+        db.delete(TABLE_OBJECTIVES, "$COL_ID = ?", arrayOf(id.toString()))
     }
 
     fun getAll(): List<TaskItem> = readableDatabase.query(
@@ -248,6 +401,21 @@ class TaskDatabase(context: Context) : SQLiteOpenHelper(
         return findById(db, taskId)
     }
 
+    /** Returns the task if its reminder is due and has not been shown yet, and marks it as shown. */
+    fun claimReminder(taskId: Long, nowMillis: Long): TaskItem? {
+        val db = writableDatabase
+        val current = findById(db, taskId) ?: return null
+        val reminderAt = current.reminderAt ?: return null
+        if (current.isDone || current.reminderNotifiedAt != null || reminderAt > nowMillis) return null
+        db.update(
+            TABLE_TASKS,
+            ContentValues().apply { put(COL_REMINDER_NOTIFIED_AT, nowMillis) },
+            "$COL_ID = ?",
+            arrayOf(taskId.toString()),
+        )
+        return findById(db, taskId)
+    }
+
     fun getReusableTasks(): List<ReusableTask> = readableDatabase.query(
         TABLE_REUSABLE_TASKS,
         REUSABLE_TASK_COLUMNS,
@@ -376,21 +544,23 @@ class TaskDatabase(context: Context) : SQLiteOpenHelper(
         frequency: RoutineFrequency,
         nextRunAt: Long,
         customDays: Set<DayOfWeek>,
+        dayOfMonth: Int?,
         taskIds: List<Long>,
         nowMillis: Long,
     ): Long {
         require(taskIds.isNotEmpty()) { "A routine needs at least one task" }
-        val db = writableDatabase
-        db.beginTransaction()
-        try {
+        return keepingRunProgress(nowMillis) { db ->
             val values = ContentValues().apply {
                 put(COL_ROUTINE_NAME, name)
                 put(COL_ROUTINE_FREQUENCY, frequency.name)
                 put(COL_ROUTINE_NEXT_RUN_AT, nextRunAt)
                 put(COL_ROUTINE_CUSTOM_DAYS, RoutineDays.encode(customDays))
-                put(COL_ROUTINE_ENABLED, 1)
+                put(COL_ROUTINE_DAY_OF_MONTH, dayOfMonth)
                 put(COL_UPDATED_AT, nowMillis)
-                if (id == null) put(COL_CREATED_AT, nowMillis)
+                if (id == null) {
+                    put(COL_ROUTINE_ENABLED, 1)
+                    put(COL_CREATED_AT, nowMillis)
+                }
             }
             val routineId = if (id == null) {
                 db.insertOrThrow(TABLE_ROUTINES, null, values)
@@ -410,12 +580,61 @@ class TaskDatabase(context: Context) : SQLiteOpenHelper(
                     },
                 )
             }
+            routineId
+        }
+    }
+
+    /**
+     * Runs [change] in a transaction. A run stores its progress as an index into the routine's
+     * steps, so when [change] adds, removes, or reorders steps, this keeps unfinished runs on the
+     * same task, or finishes them if no open step is left.
+     */
+    private fun <T> keepingRunProgress(nowMillis: Long, change: (SQLiteDatabase) -> T): T {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val runsBefore = openRunIds(db).mapNotNull { routineProgress(db, it) }
+            val result = change(db)
+            runsBefore.forEach { run ->
+                val taskIds = routineTaskIds(db, run.routineId)
+                if (taskIds == run.taskIds) return@forEach
+                val candidates = run.taskIds.drop(run.currentPosition) + taskIds
+                val nextTaskId = candidates.firstOrNull { taskId ->
+                    taskId in taskIds && findById(db, taskId)?.isDone == false
+                }
+                moveRunTo(db, run.runId, nextTaskId?.let(taskIds::indexOf), nowMillis)
+            }
             db.setTransactionSuccessful()
-            return routineId
+            return result
         } finally {
             db.endTransaction()
         }
     }
+
+    /** Moves a run to the step at [position], or finishes it when there is no step left. */
+    private fun moveRunTo(db: SQLiteDatabase, runId: Long, position: Int?, nowMillis: Long) {
+        db.update(
+            TABLE_ROUTINE_RUNS,
+            ContentValues().apply {
+                if (position == null) put(COL_RUN_COMPLETED_AT, nowMillis)
+                else put(COL_RUN_CURRENT_POSITION, position)
+            },
+            "$COL_ID = ?",
+            arrayOf(runId.toString()),
+        )
+    }
+
+    private fun openRunIds(db: SQLiteDatabase): List<Long> = db.rawQuery(
+        "SELECT rr.$COL_ID FROM $TABLE_ROUTINE_RUNS rr " +
+            "WHERE rr.$COL_RUN_COMPLETED_AT IS NULL AND $RUN_IS_LATEST_FOR_ROUTINE",
+        null,
+    ).use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.getLong(0)) } }
+
+    fun getLatestRoutineRunId(): Long = DatabaseUtils.longForQuery(
+        readableDatabase,
+        "SELECT COALESCE(MAX($COL_ID), 0) FROM $TABLE_ROUTINE_RUNS",
+        null,
+    )
 
     fun appendTaskToRoutines(
         taskId: Long,
@@ -459,10 +678,14 @@ class TaskDatabase(context: Context) : SQLiteOpenHelper(
     }
 
     fun setRoutineEnabled(id: Long, enabled: Boolean, nowMillis: Long) {
-        writableDatabase.update(
+        val db = writableDatabase
+        val routine = findRoutineById(db, id) ?: return
+        db.update(
             TABLE_ROUTINES,
             ContentValues().apply {
                 put(COL_ROUTINE_ENABLED, if (enabled) 1 else 0)
+                // Occurrences missed while paused must not fire the moment it is resumed.
+                if (enabled) put(COL_ROUTINE_NEXT_RUN_AT, routine.nextRunAfter(nowMillis))
                 put(COL_UPDATED_AT, nowMillis)
             },
             "$COL_ID = ?",
@@ -507,6 +730,15 @@ class TaskDatabase(context: Context) : SQLiteOpenHelper(
                     db.update(
                         TABLE_TASKS,
                         ContentValues().apply {
+                            put(
+                                COL_TRACKED_MILLIS,
+                                TimeTracking.totalAt(
+                                    task.trackedMillis,
+                                    task.timerStartedAt,
+                                    nowMillis,
+                                ),
+                            )
+                            if (task.isDone) skipPastReminder(task, nowMillis)
                             put(COL_IS_DONE, 0)
                             putNull(COL_COMPLETED_AT)
                             putNull(COL_TIMER_STARTED_AT)
@@ -518,20 +750,21 @@ class TaskDatabase(context: Context) : SQLiteOpenHelper(
                         arrayOf(taskId.toString()),
                     )
                 }
-                var nextRunAt = routine.nextOccurrence(scheduledAt)
-                while (nextRunAt <= nowMillis) {
-                    nextRunAt = routine.nextOccurrence(nextRunAt)
-                }
-                db.update(
-                    TABLE_ROUTINES,
-                    ContentValues().apply {
-                        put(COL_ROUTINE_NEXT_RUN_AT, nextRunAt)
-                        put(COL_UPDATED_AT, nowMillis)
-                    },
-                    "$COL_ID = ?",
-                    arrayOf(routineId.toString()),
-                )
             }
+            // Always move on, even if this occurrence already ran. A time left in the past would
+            // make its alarm fire again immediately, over and over.
+            db.update(
+                TABLE_ROUTINES,
+                ContentValues().apply {
+                    put(
+                        COL_ROUTINE_NEXT_RUN_AT,
+                        routine.nextRunAfter(maxOf(nowMillis, scheduledAt)),
+                    )
+                    put(COL_UPDATED_AT, nowMillis)
+                },
+                "$COL_ID = ?",
+                arrayOf(routineId.toString()),
+            )
             db.setTransactionSuccessful()
             return routineProgress(db, runId)
         } finally {
@@ -544,7 +777,15 @@ class TaskDatabase(context: Context) : SQLiteOpenHelper(
         SELECT rr.$COL_ID
         FROM $TABLE_ROUTINE_RUNS rr
         WHERE rr.$COL_RUN_COMPLETED_AT IS NULL
-        ORDER BY CASE WHEN rr.$COL_RUN_STARTED_AT IS NOT NULL THEN 0 ELSE 1 END,
+          AND $RUN_IS_LATEST_FOR_ROUTINE
+        ORDER BY CASE
+                     WHEN rr.$COL_ID = (
+                         SELECT $COL_TIMER_ROUTINE_RUN_ID FROM $TABLE_TASKS
+                         WHERE $COL_TIMER_STARTED_AT IS NOT NULL LIMIT 1
+                     ) THEN 0
+                     WHEN rr.$COL_RUN_STARTED_AT IS NOT NULL THEN 1
+                     ELSE 2
+                 END,
                  rr.$COL_RUN_SCHEDULED_AT DESC
         LIMIT 1
         """.trimIndent(),
@@ -553,15 +794,19 @@ class TaskDatabase(context: Context) : SQLiteOpenHelper(
         if (cursor.moveToFirst()) routineProgress(readableDatabase, cursor.getLong(0)) else null
     }
 
-    fun getReadyRoutineProgress(): RoutineProgress? = readableDatabase.query(
-        TABLE_ROUTINE_RUNS,
-        arrayOf(COL_ID),
-        "$COL_RUN_COMPLETED_AT IS NULL AND $COL_RUN_STARTED_AT IS NULL",
+    fun getReadyRoutineProgress(): RoutineProgress? = readableDatabase.rawQuery(
+        """
+        SELECT rr.$COL_ID
+        FROM $TABLE_ROUTINE_RUNS rr
+        INNER JOIN $TABLE_ROUTINES r ON r.$COL_ID = rr.$COL_RUN_ROUTINE_ID
+        WHERE rr.$COL_RUN_COMPLETED_AT IS NULL
+          AND rr.$COL_RUN_STARTED_AT IS NULL
+          AND r.$COL_ROUTINE_ENABLED = 1
+          AND $RUN_IS_LATEST_FOR_ROUTINE
+        ORDER BY rr.$COL_ID DESC
+        LIMIT 1
+        """.trimIndent(),
         null,
-        null,
-        null,
-        "$COL_RUN_SCHEDULED_AT DESC",
-        "1",
     ).use { cursor ->
         if (cursor.moveToFirst()) routineProgress(readableDatabase, cursor.getLong(0)) else null
     }
@@ -589,16 +834,7 @@ class TaskDatabase(context: Context) : SQLiteOpenHelper(
         val db = writableDatabase
         db.beginTransaction()
         try {
-            val runIds = db.query(
-                TABLE_ROUTINE_RUNS,
-                arrayOf(COL_ID),
-                "$COL_RUN_COMPLETED_AT IS NULL",
-                null,
-                null,
-                null,
-                null,
-            ).use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.getLong(0)) } }
-            runIds.forEach { runId ->
+            openRunIds(db).forEach { runId ->
                 val progress = routineProgress(db, runId) ?: return@forEach
                 val currentTaskId = progress.currentTaskId ?: return@forEach
                 if (currentTaskId !in taskIds) return@forEach
@@ -606,21 +842,7 @@ class TaskDatabase(context: Context) : SQLiteOpenHelper(
                     position > progress.currentPosition &&
                         findById(db, progress.taskIds[position])?.isDone == false
                 }
-                if (nextPosition == null) {
-                    db.update(
-                        TABLE_ROUTINE_RUNS,
-                        ContentValues().apply { put(COL_RUN_COMPLETED_AT, nowMillis) },
-                        "$COL_ID = ?",
-                        arrayOf(runId.toString()),
-                    )
-                } else {
-                    db.update(
-                        TABLE_ROUTINE_RUNS,
-                        ContentValues().apply { put(COL_RUN_CURRENT_POSITION, nextPosition) },
-                        "$COL_ID = ?",
-                        arrayOf(runId.toString()),
-                    )
-                }
+                moveRunTo(db, runId, nextPosition, nowMillis)
             }
             db.setTransactionSuccessful()
         } finally {
@@ -669,16 +891,6 @@ class TaskDatabase(context: Context) : SQLiteOpenHelper(
 
     fun findById(id: Long): TaskItem? = findById(readableDatabase, id)
 
-    fun getUpcomingReminders(nowMillis: Long): List<TaskItem> = readableDatabase.query(
-        TABLE_TASKS,
-        TASK_COLUMNS,
-        "$COL_IS_DONE = 0 AND $COL_REMINDER_AT IS NOT NULL AND $COL_REMINDER_AT > ?",
-        arrayOf(nowMillis.toString()),
-        null,
-        null,
-        "$COL_REMINDER_AT ASC",
-    ).use { cursor -> cursor.readTasks() }
-
     fun insert(
         objectiveId: Long,
         title: String,
@@ -718,13 +930,16 @@ class TaskDatabase(context: Context) : SQLiteOpenHelper(
     }
 
     fun update(id: Long, title: String, note: String, reminderAt: Long?, nowMillis: Long) {
+        val db = writableDatabase
+        val current = findById(db, id) ?: return
         val values = ContentValues().apply {
             put(COL_TITLE, title)
             put(COL_NOTE, note)
             putNullableLong(COL_REMINDER_AT, reminderAt)
+            if (reminderAt != current.reminderAt) putNull(COL_REMINDER_NOTIFIED_AT)
             put(COL_UPDATED_AT, nowMillis)
         }
-        writableDatabase.update(TABLE_TASKS, values, "$COL_ID = ?", arrayOf(id.toString()))
+        db.update(TABLE_TASKS, values, "$COL_ID = ?", arrayOf(id.toString()))
     }
 
     fun setDone(id: Long, done: Boolean, nowMillis: Long): List<Long> {
@@ -767,6 +982,7 @@ class TaskDatabase(context: Context) : SQLiteOpenHelper(
                         putNull(COL_LONG_TIMER_REMINDED_AT)
                         put(COL_COMPLETED_AT, nowMillis)
                     } else {
+                        if (current.isDone) skipPastReminder(current, nowMillis)
                         putNull(COL_COMPLETED_AT)
                     }
                     put(COL_UPDATED_AT, nowMillis)
@@ -881,8 +1097,16 @@ class TaskDatabase(context: Context) : SQLiteOpenHelper(
         return ids
     }
 
-    fun delete(id: Long) {
-        writableDatabase.delete(TABLE_TASKS, "$COL_ID = ?", arrayOf(id.toString()))
+    fun delete(id: Long, nowMillis: Long) = keepingRunProgress(nowMillis) { db ->
+        db.delete(TABLE_TASKS, "$COL_ID = ?", arrayOf(id.toString()))
+    }
+
+    /** A reminder that came due while the task was done must not go off when the task reopens. */
+    private fun ContentValues.skipPastReminder(task: TaskItem, nowMillis: Long) {
+        val reminderAt = task.reminderAt ?: return
+        if (task.reminderNotifiedAt == null && reminderAt <= nowMillis) {
+            put(COL_REMINDER_NOTIFIED_AT, nowMillis)
+        }
     }
 
     private fun recordRunningSession(db: SQLiteDatabase, task: TaskItem, nowMillis: Long) {
@@ -955,6 +1179,7 @@ class TaskDatabase(context: Context) : SQLiteOpenHelper(
             customDays = RoutineDays.decode(
                 getString(getColumnIndexOrThrow(COL_ROUTINE_CUSTOM_DAYS)),
             ),
+            dayOfMonth = getNullableLong(COL_ROUTINE_DAY_OF_MONTH)?.toInt(),
             createdAt = getLong(getColumnIndexOrThrow(COL_CREATED_AT)),
             updatedAt = getLong(getColumnIndexOrThrow(COL_UPDATED_AT)),
         )
@@ -1010,9 +1235,14 @@ class TaskDatabase(context: Context) : SQLiteOpenHelper(
             FROM $TABLE_ROUTINE_RUNS rr
             INNER JOIN $TABLE_ROUTINE_STEPS rs
                 ON rs.$COL_STEP_ROUTINE_ID = rr.$COL_RUN_ROUTINE_ID
-               AND rs.$COL_STEP_POSITION = rr.$COL_RUN_CURRENT_POSITION
+               AND rr.$COL_RUN_CURRENT_POSITION = (
+                   SELECT COUNT(*) FROM $TABLE_ROUTINE_STEPS earlier
+                   WHERE earlier.$COL_STEP_ROUTINE_ID = rs.$COL_STEP_ROUTINE_ID
+                     AND earlier.$COL_STEP_POSITION < rs.$COL_STEP_POSITION
+               )
             WHERE rr.$COL_RUN_COMPLETED_AT IS NULL
               AND rs.$COL_STEP_TASK_ID = ?
+              AND $RUN_IS_LATEST_FOR_ROUTINE
             ORDER BY CASE WHEN rr.$COL_RUN_STARTED_AT IS NOT NULL THEN 0 ELSE 1 END,
                      rr.$COL_RUN_SCHEDULED_AT DESC
             LIMIT 1
@@ -1059,6 +1289,7 @@ class TaskDatabase(context: Context) : SQLiteOpenHelper(
         timerStartedAt = getNullableLong(COL_TIMER_STARTED_AT),
         timerRoutineRunId = getNullableLong(COL_TIMER_ROUTINE_RUN_ID),
         longTimerRemindedAt = getNullableLong(COL_LONG_TIMER_REMINDED_AT),
+        reminderNotifiedAt = getNullableLong(COL_REMINDER_NOTIFIED_AT),
         updatedAt = getLong(getColumnIndexOrThrow(COL_UPDATED_AT)),
     )
 
@@ -1132,6 +1363,7 @@ class TaskDatabase(context: Context) : SQLiteOpenHelper(
                 $COL_ROUTINE_FREQUENCY TEXT NOT NULL,
                 $COL_ROUTINE_NEXT_RUN_AT INTEGER NOT NULL,
                 $COL_ROUTINE_CUSTOM_DAYS TEXT NOT NULL DEFAULT '',
+                $COL_ROUTINE_DAY_OF_MONTH INTEGER,
                 $COL_ROUTINE_ENABLED INTEGER NOT NULL DEFAULT 1,
                 $COL_CREATED_AT INTEGER NOT NULL,
                 $COL_UPDATED_AT INTEGER NOT NULL
@@ -1224,6 +1456,8 @@ class TaskDatabase(context: Context) : SQLiteOpenHelper(
                     "WHERE $COL_UPDATED_AT = 0",
             )
         }
+        // Time entries reference these tables, and SQLite rejects the insert below without them.
+        createRoutineTables(db)
         createTimeEntriesTable(db)
         db.execSQL(
             """
@@ -1273,6 +1507,27 @@ class TaskDatabase(context: Context) : SQLiteOpenHelper(
         }
     }
 
+    private fun addVersionEightFields(db: SQLiteDatabase) {
+        if (!hasColumn(db, TABLE_TASKS, COL_REMINDER_NOTIFIED_AT)) {
+            db.execSQL("ALTER TABLE $TABLE_TASKS ADD COLUMN $COL_REMINDER_NOTIFIED_AT INTEGER")
+            // Earlier versions kept no record, so treat every past reminder as already shown.
+            db.execSQL(
+                "UPDATE $TABLE_TASKS SET $COL_REMINDER_NOTIFIED_AT = $COL_REMINDER_AT " +
+                    "WHERE $COL_REMINDER_AT <= ?",
+                arrayOf(System.currentTimeMillis()),
+            )
+        }
+        if (!hasColumn(db, TABLE_ROUTINES, COL_ROUTINE_DAY_OF_MONTH)) {
+            db.execSQL("ALTER TABLE $TABLE_ROUTINES ADD COLUMN $COL_ROUTINE_DAY_OF_MONTH INTEGER")
+        }
+        db.execSQL(
+            "UPDATE $TABLE_ROUTINES SET $COL_ROUTINE_DAY_OF_MONTH = CAST(strftime('%d', " +
+                "$COL_ROUTINE_NEXT_RUN_AT / 1000, 'unixepoch', 'localtime') AS INTEGER) " +
+                "WHERE $COL_ROUTINE_FREQUENCY = ? AND $COL_ROUTINE_DAY_OF_MONTH IS NULL",
+            arrayOf(RoutineFrequency.MONTHLY.name),
+        )
+    }
+
     private fun hasColumn(db: SQLiteDatabase, table: String, column: String): Boolean =
         db.rawQuery("PRAGMA table_info($table)", null).use { cursor ->
             val nameIndex = cursor.getColumnIndexOrThrow("name")
@@ -1288,7 +1543,7 @@ class TaskDatabase(context: Context) : SQLiteOpenHelper(
 
     private companion object {
         const val DATABASE_NAME = "todo_timer.db"
-        const val DATABASE_VERSION = 7
+        const val DATABASE_VERSION = 8
         const val TABLE_OBJECTIVES = "objectives"
         const val TABLE_TASKS = "tasks"
         const val TABLE_TIME_ENTRIES = "time_entries"
@@ -1310,6 +1565,7 @@ class TaskDatabase(context: Context) : SQLiteOpenHelper(
         const val COL_TIMER_STARTED_AT = "timer_started_at"
         const val COL_TIMER_ROUTINE_RUN_ID = "timer_routine_run_id"
         const val COL_LONG_TIMER_REMINDED_AT = "long_timer_reminded_at"
+        const val COL_REMINDER_NOTIFIED_AT = "reminder_notified_at"
         const val COL_UPDATED_AT = "updated_at"
         const val COL_ENTRY_TASK_ID = "task_id"
         const val COL_ENTRY_STARTED_AT = "started_at"
@@ -1321,6 +1577,7 @@ class TaskDatabase(context: Context) : SQLiteOpenHelper(
         const val COL_ROUTINE_FREQUENCY = "frequency"
         const val COL_ROUTINE_NEXT_RUN_AT = "next_run_at"
         const val COL_ROUTINE_CUSTOM_DAYS = "custom_days"
+        const val COL_ROUTINE_DAY_OF_MONTH = "day_of_month"
         const val COL_ROUTINE_ENABLED = "is_enabled"
         const val COL_STEP_ROUTINE_ID = "routine_id"
         const val COL_STEP_TASK_ID = "task_id"
@@ -1330,6 +1587,12 @@ class TaskDatabase(context: Context) : SQLiteOpenHelper(
         const val COL_RUN_STARTED_AT = "started_at"
         const val COL_RUN_COMPLETED_AT = "completed_at"
         const val COL_RUN_CURRENT_POSITION = "current_position"
+
+        /** Skips unfinished runs (aliased `rr`) that a later run of the same routine replaced. */
+        const val RUN_IS_LATEST_FOR_ROUTINE =
+            "NOT EXISTS (SELECT 1 FROM $TABLE_ROUTINE_RUNS newer " +
+                "WHERE newer.$COL_RUN_ROUTINE_ID = rr.$COL_RUN_ROUTINE_ID " +
+                "AND newer.$COL_ID > rr.$COL_ID)"
         val OBJECTIVE_COLUMNS = arrayOf(
             COL_ID,
             COL_TITLE,
@@ -1351,6 +1614,7 @@ class TaskDatabase(context: Context) : SQLiteOpenHelper(
             COL_TIMER_STARTED_AT,
             COL_TIMER_ROUTINE_RUN_ID,
             COL_LONG_TIMER_REMINDED_AT,
+            COL_REMINDER_NOTIFIED_AT,
             COL_UPDATED_AT,
         )
         val TIME_ENTRY_COLUMNS = arrayOf(
@@ -1373,6 +1637,7 @@ class TaskDatabase(context: Context) : SQLiteOpenHelper(
             COL_ROUTINE_FREQUENCY,
             COL_ROUTINE_NEXT_RUN_AT,
             COL_ROUTINE_CUSTOM_DAYS,
+            COL_ROUTINE_DAY_OF_MONTH,
             COL_ROUTINE_ENABLED,
             COL_CREATED_AT,
             COL_UPDATED_AT,

@@ -7,7 +7,6 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
-import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -39,7 +38,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        launchAction = intent?.action
+        // Android hands back the original intent after a rotation or a reopen from Recents. Acting
+        // on it again would, for example, pop up quick add a second time.
+        val fromRecents = intent != null &&
+            intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+        if (savedInstanceState == null && !fromRecents) launchAction = intent?.action
         enableEdgeToEdge()
         setContent {
             TodoTimerTheme {
@@ -79,6 +82,8 @@ private fun TodoApp(
     val reusableTasks by viewModel.reusableTasks.collectAsStateWithLifecycle()
     val routines by viewModel.routines.collectAsStateWithLifecycle()
     val routineProgress by viewModel.routineProgress.collectAsStateWithLifecycle()
+    val readyRoutineProgress by viewModel.readyRoutineProgress.collectAsStateWithLifecycle()
+    val backupBusy by viewModel.backupBusy.collectAsStateWithLifecycle()
     var notificationAllowed by remember { mutableStateOf(context.hasNotificationPermission()) }
     var exactAlarmAllowed by remember {
         mutableStateOf(ReminderScheduler(context).hasExactAlarmAccess())
@@ -86,23 +91,18 @@ private fun TodoApp(
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted -> notificationAllowed = granted }
-    val pendingAnalyticsCsv = remember { mutableStateOf("") }
     val analyticsExportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("text/csv"),
+    ) { uri -> uri?.let(viewModel::saveAnalyticsCsv) }
+    val backupExportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream"),
     ) { uri ->
-        if (uri != null) {
-            val result = runCatching {
-                context.contentResolver.openOutputStream(uri)
-                    ?.bufferedWriter(Charsets.UTF_8)
-                    ?.use { writer -> writer.write(pendingAnalyticsCsv.value) }
-                    ?: error("Unable to open the selected file")
-            }
-            Toast.makeText(
-                context,
-                if (result.isSuccess) "Analytics CSV saved" else "Could not save analytics CSV",
-                Toast.LENGTH_SHORT,
-            ).show()
-        }
+        if (uri != null) viewModel.exportBackup(uri) else viewModel.pendingBackupPassword = null
+    }
+    val backupRestoreLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) viewModel.restoreBackup(uri) else viewModel.pendingBackupPassword = null
     }
 
     DisposableEffect(lifecycleOwner) {
@@ -130,6 +130,7 @@ private fun TodoApp(
         reusableTasks = reusableTasks,
         routines = routines,
         routineProgress = routineProgress,
+        readyRoutineProgress = readyRoutineProgress,
         launchAction = launchAction,
         onLaunchActionConsumed = onLaunchActionConsumed,
         notificationAllowed = notificationAllowed,
@@ -169,7 +170,7 @@ private fun TodoApp(
         onSaveTimeEntry = viewModel::saveTimeEntry,
         onDeleteTimeEntry = viewModel::deleteTimeEntry,
         onDownloadAnalytics = { range ->
-            pendingAnalyticsCsv.value = AnalyticsCsv.build(
+            viewModel.pendingAnalyticsCsv = AnalyticsCsv.build(
                 objectives = objectives,
                 tasks = tasks,
                 timeEntries = timeEntries,
@@ -182,6 +183,21 @@ private fun TodoApp(
                 "max-delta-time-${range.label.lowercase().replace(' ', '-')}-" +
                     java.time.LocalDate.now() + ".csv",
             )
+        },
+        backupBusy = backupBusy,
+        onExportBackup = { password ->
+            if (!backupBusy) {
+                viewModel.pendingBackupPassword = password
+                backupExportLauncher.launch(
+                    "max-delta-backup-${java.time.LocalDate.now()}.maxdelta",
+                )
+            }
+        },
+        onRestoreBackup = { password ->
+            if (!backupBusy) {
+                viewModel.pendingBackupPassword = password
+                backupRestoreLauncher.launch(arrayOf("*/*"))
+            }
         },
     )
 }

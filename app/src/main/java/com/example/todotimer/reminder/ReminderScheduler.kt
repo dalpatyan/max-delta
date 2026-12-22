@@ -13,9 +13,11 @@ class ReminderScheduler(context: Context) {
     private val alarmManager = appContext.getSystemService(AlarmManager::class.java)
 
     fun schedule(item: TaskItem) {
-        cancel(item.id)
-        val triggerAt = item.reminderAt ?: return
-        if (item.isDone || triggerAt <= System.currentTimeMillis()) return
+        cancelAlarm(item.id)
+        val reminderAt = item.reminderAt ?: return
+        if (item.isDone || item.reminderNotifiedAt != null) return
+        // A reminder missed while the phone was off goes off now.
+        val triggerAt = reminderAt.coerceAtLeast(System.currentTimeMillis() + MINIMUM_DELAY_MILLIS)
 
         val pendingIntent = pendingIntent(item.id, PendingIntent.FLAG_UPDATE_CURRENT) ?: return
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || alarmManager.canScheduleExactAlarms()) {
@@ -34,6 +36,11 @@ class ReminderScheduler(context: Context) {
     }
 
     fun cancel(itemId: Long) {
+        cancelAlarm(itemId)
+        NotificationHelper.cancelReminder(appContext, itemId)
+    }
+
+    private fun cancelAlarm(itemId: Long) {
         alarmManager.cancel(pendingIntent(itemId, PendingIntent.FLAG_NO_CREATE) ?: return)
     }
 
@@ -57,5 +64,6 @@ class ReminderScheduler(context: Context) {
     companion object {
         const val ACTION_REMINDER = "com.example.todotimer.ACTION_REMINDER"
         const val EXTRA_ITEM_ID = "item_id"
+        private const val MINIMUM_DELAY_MILLIS = 1_000L
     }
 }

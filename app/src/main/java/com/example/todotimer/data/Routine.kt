@@ -29,12 +29,18 @@ enum class RoutineFrequency(val label: String) {
         scheduledAt: Long,
         customDays: Set<DayOfWeek> = emptySet(),
         zoneId: ZoneId = ZoneId.systemDefault(),
+        dayOfMonth: Int? = null,
     ): Long {
         val scheduled = Instant.ofEpochMilli(scheduledAt).atZone(zoneId)
         val next = when (this) {
             DAILY -> scheduled.plusDays(1)
             WEEKLY -> scheduled.plusWeeks(1)
-            MONTHLY -> scheduled.plusMonths(1)
+            MONTHLY -> {
+                // The intended day is passed in, or the 31st would become the 28th after February.
+                val nextMonth = scheduled.plusMonths(1)
+                val day = dayOfMonth ?: scheduled.dayOfMonth
+                nextMonth.withDayOfMonth(minOf(day, nextMonth.toLocalDate().lengthOfMonth()))
+            }
             CUSTOM -> {
                 require(customDays.isNotEmpty()) { "Choose at least one day" }
                 val daysUntilNext = (1..7).first { offset ->
@@ -44,6 +50,38 @@ enum class RoutineFrequency(val label: String) {
             }
         }
         return next.toInstant().toEpochMilli()
+    }
+
+    /** [scheduledAt], moved forward past any occurrences that are already over at [nowMillis]. */
+    fun firstOccurrenceAfter(
+        nowMillis: Long,
+        scheduledAt: Long,
+        customDays: Set<DayOfWeek> = emptySet(),
+        zoneId: ZoneId = ZoneId.systemDefault(),
+        dayOfMonth: Int? = null,
+    ): Long {
+        var next = scheduledAt
+        while (next <= nowMillis) next = nextOccurrence(next, customDays, zoneId, dayOfMonth)
+        return next
+    }
+
+    companion object {
+        /**
+         * The day a monthly routine is meant for. Editing one while it sits on a shorter month's
+         * last day keeps the original day, unless the user picks another date.
+         */
+        fun dayOfMonthFor(
+            frequency: RoutineFrequency,
+            firstRunAt: Long,
+            existing: Routine?,
+            zoneId: ZoneId = ZoneId.systemDefault(),
+        ): Int? {
+            if (frequency != MONTHLY) return null
+            val date = Instant.ofEpochMilli(firstRunAt).atZone(zoneId).toLocalDate()
+            val unchanged = existing?.frequency == MONTHLY &&
+                Instant.ofEpochMilli(existing.nextRunAt).atZone(zoneId).toLocalDate() == date
+            return existing?.dayOfMonth?.takeIf { unchanged } ?: date.dayOfMonth
+        }
     }
 }
 
@@ -69,13 +107,20 @@ data class Routine(
     val isEnabled: Boolean,
     val taskIds: List<Long>,
     val customDays: Set<DayOfWeek> = emptySet(),
+    val dayOfMonth: Int? = null,
     val createdAt: Long,
     val updatedAt: Long,
 ) {
     fun nextOccurrence(
         scheduledAt: Long,
         zoneId: ZoneId = ZoneId.systemDefault(),
-    ): Long = frequency.nextOccurrence(scheduledAt, customDays, zoneId)
+    ): Long = frequency.nextOccurrence(scheduledAt, customDays, zoneId, dayOfMonth)
+
+    /** [nextRunAt], moved forward past any occurrences that are already over at [nowMillis]. */
+    fun nextRunAfter(
+        nowMillis: Long,
+        zoneId: ZoneId = ZoneId.systemDefault(),
+    ): Long = frequency.firstOccurrenceAfter(nowMillis, nextRunAt, customDays, zoneId, dayOfMonth)
 }
 
 data class RoutineProgress(
