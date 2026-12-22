@@ -47,6 +47,7 @@ A local-first Android productivity app organized as Objective → Task → Subta
 - Reusable templates copy task/subtask titles only; reminders, completion state, and logged time start fresh.
 - Routine schedules reuse existing tasks instead of creating duplicates. Each occurrence reopens the selected tasks and follows the saved order.
 - Custom routines can run on any user-selected combination of Sunday through Saturday.
+- Each scheduled routine run alerts once. Swiping its notification away keeps it away, and a newer run of the same routine replaces an unfinished older one.
 - Timer sessions started through a routine retain routine attribution; Analytics separates routine work from objective work without double counting.
 - Manual time edits update both cumulative task time and date-range analytics; routine attribution is preserved when an attributed session is edited.
 - CSV downloads use Android's document picker and do not require storage permission.
