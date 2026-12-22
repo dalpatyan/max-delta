@@ -14,6 +14,7 @@ data class TaskItem(
     val timerStartedAt: Long?,
     val timerRoutineRunId: Long? = null,
     val longTimerRemindedAt: Long? = null,
+    val reminderNotifiedAt: Long? = null,
     val updatedAt: Long = createdAt,
 ) {
     val isSubtask: Boolean get() = parentTaskId != null

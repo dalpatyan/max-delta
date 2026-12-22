@@ -40,9 +40,22 @@ class TaskRepository(
     val routines: StateFlow<List<Routine>> = _routines.asStateFlow()
     private val _routineProgress = MutableStateFlow<RoutineProgress?>(null)
     val routineProgress: StateFlow<RoutineProgress?> = _routineProgress.asStateFlow()
+    private val _readyRoutineProgress = MutableStateFlow<RoutineProgress?>(null)
+    val readyRoutineProgress: StateFlow<RoutineProgress?> = _readyRoutineProgress.asStateFlow()
 
     init {
-        repositoryScope.launch { refresh() }
+        repositoryScope.launch { rescheduleAlarms() }
+    }
+
+    /**
+     * Android drops an app's alarms after a restart or force stop, and never had them on a phone
+     * the data was moved to. Anything that came due in the meantime goes off right away.
+     */
+    suspend fun rescheduleAlarms() = writeMutex.withLock {
+        withContext(Dispatchers.IO) {
+            scheduleDatabaseState()
+            refresh()
+        }
     }
 
     suspend fun saveTask(
@@ -143,7 +156,7 @@ class TaskRepository(
                 reminderScheduler.cancel(it)
                 longTimerReminderScheduler.cancel(it)
             }
-            database.delete(id)
+            database.delete(id, System.currentTimeMillis())
             refresh()
         }
     }
@@ -154,7 +167,7 @@ class TaskRepository(
                 reminderScheduler.cancel(it)
                 longTimerReminderScheduler.cancel(it)
             }
-            database.deleteObjective(id)
+            database.deleteObjective(id, System.currentTimeMillis())
             refresh()
         }
     }
@@ -200,14 +213,26 @@ class TaskRepository(
                 "Choose at least one day"
             }
             id?.let(routineScheduler::cancel)
+            val nowMillis = System.currentTimeMillis()
+            val existing = id?.let { routineId ->
+                database.getRoutines().firstOrNull { it.id == routineId }
+            }
+            val firstRunAt = frequency.alignFirstOccurrence(nextRunAt, customDays)
+            val dayOfMonth = RoutineFrequency.dayOfMonthFor(frequency, firstRunAt, existing)
             val savedId = database.saveRoutine(
                 id = id,
                 name = cleanName,
                 frequency = frequency,
-                nextRunAt = frequency.alignFirstOccurrence(nextRunAt, customDays),
+                nextRunAt = frequency.firstOccurrenceAfter(
+                    nowMillis = nowMillis,
+                    scheduledAt = firstRunAt,
+                    customDays = customDays,
+                    dayOfMonth = dayOfMonth,
+                ),
                 customDays = customDays,
+                dayOfMonth = dayOfMonth,
                 taskIds = taskIds,
-                nowMillis = System.currentTimeMillis(),
+                nowMillis = nowMillis,
             )
             database.getRoutines().firstOrNull { it.id == savedId }?.let(routineScheduler::schedule)
             refresh()
@@ -232,8 +257,10 @@ class TaskRepository(
                 .filter { it.isTimerRunning }
                 .forEach { longTimerReminderScheduler.cancel(it.id) }
             database.activateRoutine(routineId, scheduledAt, System.currentTimeMillis())
-            database.getRoutines().firstOrNull { it.id == routineId }
-                ?.let(routineScheduler::schedule)
+            database.getRoutines().firstOrNull { it.id == routineId }?.let { routine ->
+                routineScheduler.schedule(routine)
+                routine.taskIds.mapNotNull(database::findById).forEach(reminderScheduler::schedule)
+            }
             database.getAll()
                 .filter { it.isTimerRunning }
                 .forEach(longTimerReminderScheduler::schedule)
@@ -287,6 +314,12 @@ class TaskRepository(
         }
     }
 
+    suspend fun claimReminder(taskId: Long): TaskItem? = writeMutex.withLock {
+        withContext(Dispatchers.IO) {
+            database.claimReminder(taskId, System.currentTimeMillis())
+        }
+    }
+
     suspend fun claimLongTimerReminder(
         taskId: Long,
         expectedStartedAt: Long,
@@ -318,16 +351,12 @@ class TaskRepository(
             }
             val previousTasks = database.getAll()
             val previousRoutines = database.getRoutines()
+
+            // Throws without changing anything if the file or password is wrong.
+            refreshMutex.withLock { database.restoreEncryptedBackup(input, password) }
+
             cancelSchedules(previousTasks, previousRoutines)
-
-            try {
-                database.restoreEncryptedBackup(input, password)
-            } catch (error: Throwable) {
-                scheduleDatabaseState()
-                refresh()
-                throw error
-            }
-
+            taskStateNotifier.onDatabaseReplaced(database.getLatestRoutineRunId())
             scheduleDatabaseState()
             refresh()
         }
@@ -363,10 +392,12 @@ class TaskRepository(
             _routines.value = database.getRoutines()
             val currentRoutineProgress = database.getActiveRoutineProgress()
             _routineProgress.value = currentRoutineProgress
+            val currentReadyRoutineProgress = database.getReadyRoutineProgress()
+            _readyRoutineProgress.value = currentReadyRoutineProgress
             taskStateNotifier.sync(
                 tasks = currentTasks,
                 routineProgress = currentRoutineProgress,
-                readyRoutineProgress = database.getReadyRoutineProgress(),
+                readyRoutineProgress = currentReadyRoutineProgress,
             )
         }
     }

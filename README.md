@@ -47,6 +47,10 @@ A local-first Android productivity app organized as Objective → Task → Subta
 - Reusable templates copy task/subtask titles only; reminders, completion state, and logged time start fresh.
 - Routine schedules reuse existing tasks instead of creating duplicates. Each occurrence reopens the selected tasks and follows the saved order.
 - Custom routines can run on any user-selected combination of Sunday through Saturday.
+- A reminder or routine that came due while the phone was off, or the app was force stopped, goes off once when the phone or app starts again.
+- A routine scheduled for a time that has already passed waits for its next occurrence. Editing a paused routine keeps it paused.
+- A monthly routine on the 29th, 30th, or 31st runs on the last day of shorter months.
+- Deleting or reordering routine tasks keeps an unfinished run on its current task.
 - Each scheduled routine run alerts once. Swiping its notification away keeps it away, and a newer run of the same routine replaces an unfinished older one.
 - Timer sessions started through a routine retain routine attribution; Analytics separates routine work from objective work without double counting.
 - Manual time edits update both cumulative task time and date-range analytics; routine attribution is preserved when an attributed session is edited.
@@ -67,7 +71,7 @@ A local-first Android productivity app organized as Objective → Task → Subta
 4. Select an Android 8.0 (API 26) or newer emulator/device.
 5. Click **Run**.
 
-The project uses Kotlin, Jetpack Compose, Material 3, `SQLiteOpenHelper`, `AlarmManager`, and Android home-screen widgets. It does not require a backend or API key. Upgrading preserves existing data; version 1 tasks are grouped under an “Imported tasks” objective, pre-tag objectives start with no tags, and the v1.7 database migration adds notes, custom routine days, and long-timer reminder state in place.
+The project uses Kotlin, Jetpack Compose, Material 3, `SQLiteOpenHelper`, `AlarmManager`, and Android home-screen widgets. It does not require a backend or API key. Upgrading preserves existing data; version 1 tasks are grouped under an “Imported tasks” objective, pre-tag objectives start with no tags, the v1.7 database migration adds notes, custom routine days, and long-timer reminder state, and the v1.8 migration adds reminder delivery state and the intended day for monthly routines.
 
 ## Build commands
 

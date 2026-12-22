@@ -22,6 +22,11 @@ class RoutineAlertLog(context: Context) {
 
     fun markDismissed(runId: Long) = record(KEY_LAST_DISMISSED, runId)
 
+    /** Run ids start over with a restored database: keep its runs silent and alert for new ones. */
+    fun reset(latestRunId: Long) {
+        preferences.edit().clear().putLong(KEY_LAST_ALERTED, latestRunId).apply()
+    }
+
     private fun record(key: String, runId: Long) {
         if (runId <= preferences.getLong(key, NO_RUN)) return
         preferences.edit().putLong(key, runId).apply()
