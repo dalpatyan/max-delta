@@ -7,7 +7,6 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
-import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -20,7 +19,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
@@ -33,7 +31,6 @@ import com.example.todotimer.reminder.ReminderScheduler
 import com.example.todotimer.ui.TaskViewModel
 import com.example.todotimer.ui.TodoScreen
 import com.example.todotimer.ui.theme.TodoTimerTheme
-import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val viewModel: TaskViewModel by viewModels()
@@ -41,7 +38,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        launchAction = intent?.action
+        // Android hands back the original intent after a rotation or a reopen from Recents. Acting
+        // on it again would, for example, pop up quick add a second time.
+        val fromRecents = intent != null &&
+            intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+        if (savedInstanceState == null && !fromRecents) launchAction = intent?.action
         enableEdgeToEdge()
         setContent {
             TodoTimerTheme {
@@ -81,92 +82,27 @@ private fun TodoApp(
     val reusableTasks by viewModel.reusableTasks.collectAsStateWithLifecycle()
     val routines by viewModel.routines.collectAsStateWithLifecycle()
     val routineProgress by viewModel.routineProgress.collectAsStateWithLifecycle()
+    val readyRoutineProgress by viewModel.readyRoutineProgress.collectAsStateWithLifecycle()
+    val backupBusy by viewModel.backupBusy.collectAsStateWithLifecycle()
     var notificationAllowed by remember { mutableStateOf(context.hasNotificationPermission()) }
     var exactAlarmAllowed by remember {
         mutableStateOf(ReminderScheduler(context).hasExactAlarmAccess())
     }
-    val appScope = rememberCoroutineScope()
-    var backupBusy by remember { mutableStateOf(false) }
-    var pendingExportPassword by remember { mutableStateOf<String?>(null) }
-    var pendingRestorePassword by remember { mutableStateOf<String?>(null) }
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted -> notificationAllowed = granted }
-    val pendingAnalyticsCsv = remember { mutableStateOf("") }
     val analyticsExportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("text/csv"),
-    ) { uri ->
-        if (uri != null) {
-            val result = runCatching {
-                context.contentResolver.openOutputStream(uri)
-                    ?.bufferedWriter(Charsets.UTF_8)
-                    ?.use { writer -> writer.write(pendingAnalyticsCsv.value) }
-                    ?: error("Unable to open the selected file")
-            }
-            Toast.makeText(
-                context,
-                if (result.isSuccess) "Analytics CSV saved" else "Could not save analytics CSV",
-                Toast.LENGTH_SHORT,
-            ).show()
-        }
-    }
+    ) { uri -> uri?.let(viewModel::saveAnalyticsCsv) }
     val backupExportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream"),
     ) { uri ->
-        val password = pendingExportPassword
-        pendingExportPassword = null
-        if (uri != null && password != null) {
-            backupBusy = true
-            appScope.launch {
-                val passwordChars = password.toCharArray()
-                val result = runCatching {
-                    context.contentResolver.openOutputStream(uri)?.use { output ->
-                        viewModel.exportBackup(output, passwordChars)
-                    } ?: error("Unable to open the selected file.")
-                }
-                passwordChars.fill('\u0000')
-                backupBusy = false
-                Toast.makeText(
-                    context,
-                    result.fold(
-                        onSuccess = { "Encrypted backup saved" },
-                        onFailure = { error ->
-                            "Backup failed: ${error.message ?: "unknown error"}"
-                        },
-                    ),
-                    Toast.LENGTH_LONG,
-                ).show()
-            }
-        }
+        if (uri != null) viewModel.exportBackup(uri) else viewModel.pendingBackupPassword = null
     }
     val backupRestoreLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
-        val password = pendingRestorePassword
-        pendingRestorePassword = null
-        if (uri != null && password != null) {
-            backupBusy = true
-            appScope.launch {
-                val passwordChars = password.toCharArray()
-                val result = runCatching {
-                    context.contentResolver.openInputStream(uri)?.use { input ->
-                        viewModel.restoreBackup(input, passwordChars)
-                    } ?: error("Unable to open the selected file.")
-                }
-                passwordChars.fill('\u0000')
-                backupBusy = false
-                Toast.makeText(
-                    context,
-                    result.fold(
-                        onSuccess = { "Backup restored successfully" },
-                        onFailure = { error ->
-                            "Restore failed: ${error.message ?: "unknown error"}"
-                        },
-                    ),
-                    Toast.LENGTH_LONG,
-                ).show()
-            }
-        }
+        if (uri != null) viewModel.restoreBackup(uri) else viewModel.pendingBackupPassword = null
     }
 
     DisposableEffect(lifecycleOwner) {
@@ -194,6 +130,7 @@ private fun TodoApp(
         reusableTasks = reusableTasks,
         routines = routines,
         routineProgress = routineProgress,
+        readyRoutineProgress = readyRoutineProgress,
         launchAction = launchAction,
         onLaunchActionConsumed = onLaunchActionConsumed,
         notificationAllowed = notificationAllowed,
@@ -233,7 +170,7 @@ private fun TodoApp(
         onSaveTimeEntry = viewModel::saveTimeEntry,
         onDeleteTimeEntry = viewModel::deleteTimeEntry,
         onDownloadAnalytics = { range ->
-            pendingAnalyticsCsv.value = AnalyticsCsv.build(
+            viewModel.pendingAnalyticsCsv = AnalyticsCsv.build(
                 objectives = objectives,
                 tasks = tasks,
                 timeEntries = timeEntries,
@@ -250,7 +187,7 @@ private fun TodoApp(
         backupBusy = backupBusy,
         onExportBackup = { password ->
             if (!backupBusy) {
-                pendingExportPassword = password
+                viewModel.pendingBackupPassword = password
                 backupExportLauncher.launch(
                     "max-delta-backup-${java.time.LocalDate.now()}.maxdelta",
                 )
@@ -258,7 +195,7 @@ private fun TodoApp(
         },
         onRestoreBackup = { password ->
             if (!backupBusy) {
-                pendingRestorePassword = password
+                viewModel.pendingBackupPassword = password
                 backupRestoreLauncher.launch(arrayOf("*/*"))
             }
         },

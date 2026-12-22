@@ -38,6 +38,7 @@ internal fun RoutineSection(
     modifier: Modifier,
     routines: List<Routine>,
     routineProgress: RoutineProgress?,
+    readyRoutineProgress: RoutineProgress?,
     tasks: List<TaskItem>,
     onEdit: (Routine) -> Unit,
     onSetEnabled: (Routine, Boolean) -> Unit,
@@ -49,14 +50,13 @@ internal fun RoutineSection(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        routineProgress?.let { progress ->
-            item(key = "routine_progress") {
-                ActiveRoutineCard(
-                    progress = progress,
-                    currentTask = progress.currentTaskId?.let(tasksById::get),
-                    onStart = { onStartRoutine(progress) },
-                )
-            }
+        val currentRuns = listOfNotNull(routineProgress, readyRoutineProgress).distinctBy { it.runId }
+        items(currentRuns, key = { "routine_run_${it.runId}" }) { progress ->
+            ActiveRoutineCard(
+                progress = progress,
+                currentTask = progress.currentTaskId?.let(tasksById::get),
+                onStart = { onStartRoutine(progress) },
+            )
         }
         item(key = "routine_heading") {
             Column {
