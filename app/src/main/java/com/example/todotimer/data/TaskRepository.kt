@@ -25,6 +25,7 @@ class TaskRepository(
 ) {
     private val repositoryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val writeMutex = Mutex()
+    private val refreshMutex = Mutex()
     private val _objectives = MutableStateFlow<List<Objective>>(emptyList())
     val objectives: StateFlow<List<Objective>> = _objectives.asStateFlow()
     private val _tasks = MutableStateFlow<List<TaskItem>>(emptyList())
@@ -299,20 +300,23 @@ class TaskRepository(
         }
     }
 
-    suspend fun refresh() = withContext(Dispatchers.IO) {
-        val currentObjectives = database.getObjectives()
-        val currentTasks = database.getAll()
-        _objectives.value = currentObjectives
-        _tasks.value = currentTasks
-        _timeEntries.value = database.getTimeEntries()
-        _reusableTasks.value = database.getReusableTasks()
-        _routines.value = database.getRoutines()
-        val currentRoutineProgress = database.getActiveRoutineProgress()
-        _routineProgress.value = currentRoutineProgress
-        taskStateNotifier.sync(
-            tasks = currentTasks,
-            routineProgress = currentRoutineProgress,
-            readyRoutineProgress = database.getReadyRoutineProgress(),
-        )
+    /** Serialized so a slower, older refresh cannot re-post a notification a newer one removed. */
+    suspend fun refresh() = refreshMutex.withLock {
+        withContext(Dispatchers.IO) {
+            val currentObjectives = database.getObjectives()
+            val currentTasks = database.getAll()
+            _objectives.value = currentObjectives
+            _tasks.value = currentTasks
+            _timeEntries.value = database.getTimeEntries()
+            _reusableTasks.value = database.getReusableTasks()
+            _routines.value = database.getRoutines()
+            val currentRoutineProgress = database.getActiveRoutineProgress()
+            _routineProgress.value = currentRoutineProgress
+            taskStateNotifier.sync(
+                tasks = currentTasks,
+                routineProgress = currentRoutineProgress,
+                readyRoutineProgress = database.getReadyRoutineProgress(),
+            )
+        }
     }
 }

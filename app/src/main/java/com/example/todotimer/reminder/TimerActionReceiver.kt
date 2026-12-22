@@ -30,6 +30,14 @@ class TimerActionReceiver : BroadcastReceiver() {
                         val runId = intent.getLongExtra(EXTRA_ROUTINE_RUN_ID, -1L)
                         if (runId >= 0L) repository.startRoutine(runId)
                     }
+                    ACTION_DISMISS_ROUTINE -> {
+                        val runId = intent.getLongExtra(EXTRA_ROUTINE_RUN_ID, -1L)
+                        if (runId >= 0L) {
+                            RoutineAlertLog(context).markDismissed(runId)
+                            // The process may have just started and re-shown it; sync hides it again.
+                            repository.refresh()
+                        }
+                    }
                 }
             } finally {
                 pendingResult.finish()
@@ -41,12 +49,14 @@ class TimerActionReceiver : BroadcastReceiver() {
         const val ACTION_STOP_TIMER = "com.example.todotimer.action.STOP_TIMER"
         const val ACTION_MARK_DONE = "com.example.todotimer.action.MARK_DONE"
         const val ACTION_START_ROUTINE = "com.example.todotimer.action.START_ROUTINE"
+        const val ACTION_DISMISS_ROUTINE = "com.example.todotimer.action.DISMISS_ROUTINE"
         const val EXTRA_TASK_ID = "timer_task_id"
         const val EXTRA_ROUTINE_RUN_ID = "routine_run_id"
         private val supportedActions = setOf(
             ACTION_STOP_TIMER,
             ACTION_MARK_DONE,
             ACTION_START_ROUTINE,
+            ACTION_DISMISS_ROUTINE,
         )
     }
 }

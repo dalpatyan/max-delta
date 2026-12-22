@@ -76,6 +76,16 @@ data class Routine(
         scheduledAt: Long,
         zoneId: ZoneId = ZoneId.systemDefault(),
     ): Long = frequency.nextOccurrence(scheduledAt, customDays, zoneId)
+
+    /** [nextRunAt], moved forward past any occurrences that are already over at [nowMillis]. */
+    fun nextRunAfter(
+        nowMillis: Long,
+        zoneId: ZoneId = ZoneId.systemDefault(),
+    ): Long {
+        var next = nextRunAt
+        while (next <= nowMillis) next = nextOccurrence(next, zoneId)
+        return next
+    }
 }
 
 data class RoutineProgress(

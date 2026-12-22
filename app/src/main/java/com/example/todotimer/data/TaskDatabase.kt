@@ -459,10 +459,14 @@ class TaskDatabase(context: Context) : SQLiteOpenHelper(
     }
 
     fun setRoutineEnabled(id: Long, enabled: Boolean, nowMillis: Long) {
-        writableDatabase.update(
+        val db = writableDatabase
+        val routine = findRoutineById(db, id) ?: return
+        db.update(
             TABLE_ROUTINES,
             ContentValues().apply {
                 put(COL_ROUTINE_ENABLED, if (enabled) 1 else 0)
+                // Occurrences missed while paused must not fire the moment it is resumed.
+                if (enabled) put(COL_ROUTINE_NEXT_RUN_AT, routine.nextRunAfter(nowMillis))
                 put(COL_UPDATED_AT, nowMillis)
             },
             "$COL_ID = ?",
@@ -544,6 +548,7 @@ class TaskDatabase(context: Context) : SQLiteOpenHelper(
         SELECT rr.$COL_ID
         FROM $TABLE_ROUTINE_RUNS rr
         WHERE rr.$COL_RUN_COMPLETED_AT IS NULL
+          AND $RUN_IS_LATEST_FOR_ROUTINE
         ORDER BY CASE WHEN rr.$COL_RUN_STARTED_AT IS NOT NULL THEN 0 ELSE 1 END,
                  rr.$COL_RUN_SCHEDULED_AT DESC
         LIMIT 1
@@ -553,15 +558,19 @@ class TaskDatabase(context: Context) : SQLiteOpenHelper(
         if (cursor.moveToFirst()) routineProgress(readableDatabase, cursor.getLong(0)) else null
     }
 
-    fun getReadyRoutineProgress(): RoutineProgress? = readableDatabase.query(
-        TABLE_ROUTINE_RUNS,
-        arrayOf(COL_ID),
-        "$COL_RUN_COMPLETED_AT IS NULL AND $COL_RUN_STARTED_AT IS NULL",
+    fun getReadyRoutineProgress(): RoutineProgress? = readableDatabase.rawQuery(
+        """
+        SELECT rr.$COL_ID
+        FROM $TABLE_ROUTINE_RUNS rr
+        INNER JOIN $TABLE_ROUTINES r ON r.$COL_ID = rr.$COL_RUN_ROUTINE_ID
+        WHERE rr.$COL_RUN_COMPLETED_AT IS NULL
+          AND rr.$COL_RUN_STARTED_AT IS NULL
+          AND r.$COL_ROUTINE_ENABLED = 1
+          AND $RUN_IS_LATEST_FOR_ROUTINE
+        ORDER BY rr.$COL_ID DESC
+        LIMIT 1
+        """.trimIndent(),
         null,
-        null,
-        null,
-        "$COL_RUN_SCHEDULED_AT DESC",
-        "1",
     ).use { cursor ->
         if (cursor.moveToFirst()) routineProgress(readableDatabase, cursor.getLong(0)) else null
     }
@@ -1013,6 +1022,7 @@ class TaskDatabase(context: Context) : SQLiteOpenHelper(
                AND rs.$COL_STEP_POSITION = rr.$COL_RUN_CURRENT_POSITION
             WHERE rr.$COL_RUN_COMPLETED_AT IS NULL
               AND rs.$COL_STEP_TASK_ID = ?
+              AND $RUN_IS_LATEST_FOR_ROUTINE
             ORDER BY CASE WHEN rr.$COL_RUN_STARTED_AT IS NOT NULL THEN 0 ELSE 1 END,
                      rr.$COL_RUN_SCHEDULED_AT DESC
             LIMIT 1
@@ -1330,6 +1340,12 @@ class TaskDatabase(context: Context) : SQLiteOpenHelper(
         const val COL_RUN_STARTED_AT = "started_at"
         const val COL_RUN_COMPLETED_AT = "completed_at"
         const val COL_RUN_CURRENT_POSITION = "current_position"
+
+        /** Skips unfinished runs (aliased `rr`) that a later run of the same routine replaced. */
+        const val RUN_IS_LATEST_FOR_ROUTINE =
+            "NOT EXISTS (SELECT 1 FROM $TABLE_ROUTINE_RUNS newer " +
+                "WHERE newer.$COL_RUN_ROUTINE_ID = rr.$COL_RUN_ROUTINE_ID " +
+                "AND newer.$COL_ID > rr.$COL_ID)"
         val OBJECTIVE_COLUMNS = arrayOf(
             COL_ID,
             COL_TITLE,

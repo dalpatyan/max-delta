@@ -77,4 +77,26 @@ class RoutineTest {
         )
         assertEquals(selected, RoutineDays.decode(RoutineDays.encode(selected)))
     }
+
+    @Test
+    fun `resuming skips occurrences missed while paused`() {
+        val zone = ZoneId.of("Asia/Kolkata")
+        fun at(day: Int, hour: Int) = LocalDateTime.of(2026, 7, day, hour, 0)
+            .atZone(zone)
+            .toInstant()
+            .toEpochMilli()
+        val routine = Routine(
+            id = 1L,
+            name = "Morning",
+            frequency = RoutineFrequency.DAILY,
+            nextRunAt = at(day = 20, hour = 7),
+            isEnabled = false,
+            taskIds = listOf(1L),
+            createdAt = 0L,
+            updatedAt = 0L,
+        )
+
+        assertEquals(at(day = 24, hour = 7), routine.nextRunAfter(at(day = 23, hour = 9), zone))
+        assertEquals(at(day = 20, hour = 7), routine.nextRunAfter(at(day = 19, hour = 9), zone))
+    }
 }
